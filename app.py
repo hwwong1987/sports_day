@@ -2023,7 +2023,7 @@ else:
             st.success(st.session_state.pop("quota_saved_banner"))
 
         has_students = "df_students" in st.session_state
-                with st.expander("📂 學生名冊管理（上傳一次永久儲存並同步雲端）", expanded=not has_students):
+        with st.expander("📂 學生名冊管理（上傳一次永久儲存並同步雲端）", expanded=not has_students):
             up_ver = st.session_state.get("stu_up_ver", 0)
             uploaded_file = st.file_uploader(
                 "上傳全校學生名冊 Excel/CSV (含欄位：班別、學號、姓名、性別)",
