@@ -2023,8 +2023,13 @@ else:
             st.success(st.session_state.pop("quota_saved_banner"))
 
         has_students = "df_students" in st.session_state
-        with st.expander("📂 學生名冊管理（上傳一次永久儲存並同步雲端）", expanded=not has_students):
-            uploaded_file = st.file_uploader("上傳全校學生名冊 Excel/CSV (含欄位：班別、學號、姓名、性別)", type=["xlsx", "csv"])
+                with st.expander("📂 學生名冊管理（上傳一次永久儲存並同步雲端）", expanded=not has_students):
+            up_ver = st.session_state.get("stu_up_ver", 0)
+            uploaded_file = st.file_uploader(
+                "上傳全校學生名冊 Excel/CSV (含欄位：班別、學號、姓名、性別)",
+                type=["xlsx", "csv"],
+                key=f"stu_uploader_{up_ver}"
+            )
             if uploaded_file:
                 raw_df = pd.read_excel(uploaded_file) if uploaded_file.name.endswith(".xlsx") else pd.read_csv(uploaded_file)
                 new_df = normalize_students_df(raw_df)
@@ -2034,6 +2039,7 @@ else:
                     st.error(f"❌ 上傳檔案缺少必要欄位：{', '.join(sorted(missing_cols))}（需包含：班別、學號、姓名、性別）")
                 else:
                     synced = save_students_to_disk(new_df)
+                    st.session_state["stu_up_ver"] = up_ver + 1
                     if synced:
                         st.session_state["quota_saved_banner"] = f"🎉 學生名冊已永久儲存並同步至 Google Drive，共 {len(new_df)} 人！"
                     else:
