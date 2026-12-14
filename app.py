@@ -37,6 +37,42 @@ def get_grade_digit(text):
     first = str(text).strip()[0]
     return ZH_TO_NUM.get(first, first if first.isdigit() else "1")
 
+def normalize_gender(val):
+    if pd.isna(val):
+        return ""
+    s = str(val).strip().upper()
+    if s in ["男", "M", "MALE", "B", "BOY", "BOYS", "男性", "男子"]:
+        return "男"
+    if s in ["女", "F", "FEMALE", "G", "GIRL", "GIRLS", "女性", "女子"]:
+        return "女"
+    if "男" in s:
+        return "男"
+    if "女" in s:
+        return "女"
+    return s
+
+def normalize_students_df(df):
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+    for col in ["班別", "姓名", "性別"]:
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str).str.strip()
+    if "班別" in df.columns and "姓名" in df.columns:
+        df = df[(df["班別"] != "") & (df["姓名"] != "")].copy()
+    if "班別" in df.columns:
+        df["班別"] = df["班別"].str.upper()
+    if "學號" in df.columns:
+        s_id = df["學號"].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        if len(s_id) > 0 and s_id.str.fullmatch(r"\d+").all() and not s_id.str.startswith("0").any():
+            df["學號"] = s_id.astype(int)
+        else:
+            df["學號"] = s_id
+    if "性別" in df.columns:
+        df["性別"] = df["性別"].apply(normalize_gender)
+    return df.reset_index(drop=True)
+
 FINAL_SEED_LANES = [3, 4, 5, 6, 7, 2, 1, 8]
 POINT_SYSTEM = {1: 9, 2: 7, 3: 6, 4: 5, 5: 4, 6: 3, 7: 2, 8: 1}
 
@@ -178,10 +214,10 @@ def push_full_state_to_cloud(show_error=True):
 
     students_records = []
     if "df_students" in st.session_state and st.session_state["df_students"] is not None:
-        students_records = st.session_state["df_students"].fillna("").to_dict(orient="records")
+        students_records = normalize_students_df(st.session_state["df_students"]).fillna("").to_dict(orient="records")
     elif os.path.exists(STUDENTS_FILE):
         try:
-            students_records = pd.read_excel(STUDENTS_FILE).fillna("").to_dict(orient="records")
+            students_records = normalize_students_df(pd.read_excel(STUDENTS_FILE)).fillna("").to_dict(orient="records")
         except Exception:
             pass
 
@@ -278,7 +314,7 @@ def pull_full_state_from_cloud(force=False):
                 # 4. 學生名冊
                 stu_recs = data.get("students_records")
                 if isinstance(stu_recs, list) and len(stu_recs) > 0:
-                    df_cloud_stu = pd.DataFrame(stu_recs)
+                    df_cloud_stu = normalize_students_df(pd.DataFrame(stu_recs))
                     df_cloud_stu.to_excel(STUDENTS_FILE, index=False)
                     st.session_state["df_students"] = df_cloud_stu
 
@@ -502,7 +538,7 @@ def build_class_blank_registration_doc(classes_to_export, school_name, session_t
         p_t.paragraph_format.space_before = Pt(0)
         p_t.paragraph_format.space_after = Pt(1)
         p_t.paragraph_format.line_spacing = 1.0
-        
+
         r1 = p_t.add_run(f"{school_name}  {sess}陸運會 【{c_name}】學生選拔報名登記表")
         r1.font.bold = True
         r1.font.size = Pt(13.5)
@@ -623,9 +659,9 @@ def build_class_blank_registration_doc(classes_to_export, school_name, session_t
             r_idx = i + 2
             sid = str(s["學號"])
             sname = str(s["姓名"])
-            sgender = str(s["性別"]).strip()
+            sgender = normalize_gender(s["性別"])
 
-            is_boy = (sgender in ["男", "M", "B"])
+            is_boy = (sgender == "男")
             gender_code = "M" if is_boy else "F"
             chosen_item = reg_map.get(sid, "")
 
@@ -744,11 +780,11 @@ def build_word_document(events_data, school_name, session_title, output_filename
     title_p = doc.add_paragraph()
     title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title_p.paragraph_format.space_after = Pt(2)
-    
+
     r1 = title_p.add_run(f"{school_name}\n")
     r1.font.size = Pt(17)
     r1.font.bold = True
-    
+
     sess = session_title if ("屆" in session_title or "年度" in session_title) else f"第{session_title}屆"
     r2 = title_p.add_run(f"{sess}陸運會 比賽程序秩序冊（含檢錄次序表）\n")
     r2.font.size = Pt(13)
@@ -1088,7 +1124,7 @@ def build_awards_doc(standing_df, school_name, session_title, output_filename):
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p_title.paragraph_format.space_after = Pt(2)
-    
+
     r_t1 = p_title.add_run(f"{school_name}\n")
     r_t1.font.bold = True
     r_t1.font.size = Pt(16)
@@ -1268,11 +1304,11 @@ def compile_single_class_entries(class_name):
     c_students = df_stu[df_stu["班別"] == class_name].sort_values(by="學號")
     grade = int(class_name[0]) if class_name[0].isdigit() else 1
     valid_grade_events = set(get_ordered_grade_events(grade))
-    
+
     saved_reg = load_class_reg(class_name)
     reg_map = {str(r["學號"]): r["項目"] for r in saved_reg}
     grade_ev_ids = [eid for eid, enm in MASTER_EVENTS.items() if str(eid).startswith(str(grade)) or get_grade_digit(enm) == str(grade)]
-    
+
     schedule_cache = {}
     for eid in grade_ev_ids:
         enm = MASTER_EVENTS[eid]
@@ -1283,14 +1319,14 @@ def compile_single_class_entries(class_name):
         elif meta.get("type") == "field":
             sch = load_custom_schedule(eid)
             schedule_cache[eid] = sch if sch is not None else generate_auto_field_schedule(eid, enm)
-            
+
     student_entries = []
     for _, s in c_students.iterrows():
-        sid, sname, gender = str(s["學號"]), str(s["姓名"]), str(s["性別"])
+        sid, sname, gender = str(s["學號"]), str(s["姓名"]), normalize_gender(s["性別"])
         raw_chosen = reg_map.get(sid, "-- 不參賽 --")
         chosen_item = raw_chosen if raw_chosen in valid_grade_events else "-- 不參賽 --"
         entry = {"學號": sid, "姓名": sname, "性別": gender, "項目": chosen_item, "場次": "—", "組別": "—", "線道": "—", "排序": "—"}
-        
+
         if chosen_item != "-- 不參賽 --":
             target_eid = next((eid for eid in grade_ev_ids if (gender in MASTER_EVENTS[eid]) and (chosen_item in MASTER_EVENTS[eid])), None)
             if target_eid and target_eid in schedule_cache:
@@ -1307,7 +1343,7 @@ def compile_single_class_entries(class_name):
                         entry["組別"] = "直接決賽"
                         entry["排序"] = f"第 {m_row.iloc[0]['出場次序']} 位"
         student_entries.append(entry)
-        
+
     relay_info = load_class_relay(class_name)
     return student_entries, relay_info
 
@@ -1333,7 +1369,7 @@ def build_class_entry_doc(classes_to_export, school_name, session_title, output_
         r1 = p_t.add_run(f"{school_name}\n")
         r1.font.bold = True
         r1.font.size = Pt(16)
-        
+
         r2 = p_t.add_run(f"{sess}陸運會 【{c_name}】班際參賽名單暨道次排序表\n")
         r2.font.bold = True
         r2.font.size = Pt(13)
@@ -1388,7 +1424,7 @@ def build_class_entry_doc(classes_to_export, school_name, session_title, output_
         p_h2.paragraph_format.space_before = Pt(4)
         p_h2.paragraph_format.space_after = Pt(3)
         p_h2.paragraph_format.keep_with_next = True
-        
+
         lane_map = {"A": 3, "B": 4, "C": 5, "D": 6, "E": 7}
         c_lane = lane_map.get(c_name[-1].upper(), 3)
         p_h2.add_run(f"🎽 班際 {relay_item_name}（【場次 {relay_eid}】｜ 線道：第 {c_lane} 線）").bold = True
@@ -1448,11 +1484,12 @@ def save_quota_matrix(data):
 
 def load_saved_students():
     if os.path.exists(STUDENTS_FILE):
-        try: return pd.read_excel(STUDENTS_FILE)
+        try: return normalize_students_df(pd.read_excel(STUDENTS_FILE))
         except Exception: return None
     return None
 
 def save_students_to_disk(df):
+    df = normalize_students_df(df)
     df.to_excel(STUDENTS_FILE, index=False)
     st.session_state["df_students"] = df
     return push_full_state_to_cloud()
@@ -1487,7 +1524,12 @@ def load_all_registrations():
                 with open(os.path.join(REG_DATA_DIR, f), "r", encoding="utf-8") as fp:
                     try: all_regs.extend(json.load(fp))
                     except: pass
-    return pd.DataFrame(all_regs) if all_regs else pd.DataFrame(columns=["班別", "學號", "姓名", "性別", "項目"])
+    if all_regs:
+        df_all = pd.DataFrame(all_regs)
+        if "性別" in df_all.columns:
+            df_all["性別"] = df_all["性別"].apply(normalize_gender)
+        return df_all
+    return pd.DataFrame(columns=["班別", "學號", "姓名", "性別", "項目"])
 
 def save_custom_schedule(eid, df):
     path = os.path.join(SCHEDULES_DIR, f"sch_{eid}.json")
@@ -1555,15 +1597,15 @@ def generate_auto_track_schedule(eid, ename):
     g_num = get_grade_digit(ename)
     g = int(g_num)
     gender = "男" if "男子" in ename else ("女" if "女子" in ename else "混合")
-    
+
     clean_item = ename
     for pfx in ["一年級", "二年級", "三年級", "四年級", "五年級", "六年級", "男子", "女子", "(決賽)"]:
         clean_item = clean_item.replace(pfx, "")
 
     df_reg = load_all_registrations()
     matches = df_reg[
-        (df_reg["性別"] == gender) & 
-        (df_reg["項目"] == clean_item) & 
+        (df_reg["性別"] == gender) &
+        (df_reg["項目"] == clean_item) &
         (df_reg["班別"].str.startswith(str(g), na=False))
     ].copy()
 
@@ -1591,15 +1633,15 @@ def generate_auto_field_schedule(eid, ename):
     g_num = get_grade_digit(ename)
     g = int(g_num)
     gender = "男" if "男子" in ename else ("女" if "女子" in ename else "混合")
-    
+
     clean_item = ename
     for pfx in ["一年級", "二年級", "三年級", "四年級", "五年級", "六年級", "男子", "女子"]:
         clean_item = clean_item.replace(pfx, "")
 
     df_reg = load_all_registrations()
     matches = df_reg[
-        (df_reg["性別"] == gender) & 
-        (df_reg["項目"] == clean_item) & 
+        (df_reg["性別"] == gender) &
+        (df_reg["項目"] == clean_item) &
         (df_reg["班別"].str.startswith(str(g), na=False))
     ].copy()
 
@@ -1875,7 +1917,7 @@ def render_spectator_dashboard(cfg):
             with c_s2: search_name = st.text_input("輸入學生姓名／學號關鍵字", placeholder="例如：陳大文、03", key="pub_search_name")
 
             target_classes = sorted(df_stu["班別"].unique()) if search_class == "-- 全部班別 --" else [search_class]
-            
+
             all_found = []
             for c_nm in target_classes:
                 entries, _ = compile_single_class_entries(c_nm)
@@ -1924,6 +1966,8 @@ cfg = get_config()
 if "df_students" not in st.session_state:
     saved_df = load_saved_students()
     if saved_df is not None: st.session_state["df_students"] = saved_df
+elif st.session_state["df_students"] is not None:
+    st.session_state["df_students"] = normalize_students_df(st.session_state["df_students"])
 
 is_public_mode = st.query_params.get("mode") == "public"
 
@@ -1982,13 +2026,19 @@ else:
         with st.expander("📂 學生名冊管理（上傳一次永久儲存並同步雲端）", expanded=not has_students):
             uploaded_file = st.file_uploader("上傳全校學生名冊 Excel/CSV (含欄位：班別、學號、姓名、性別)", type=["xlsx", "csv"])
             if uploaded_file:
-                new_df = pd.read_excel(uploaded_file) if uploaded_file.name.endswith(".xlsx") else pd.read_csv(uploaded_file)
-                synced = save_students_to_disk(new_df)
-                if synced:
-                    st.session_state["quota_saved_banner"] = f"🎉 學生名冊已永久儲存並同步至 Google Drive，共 {len(new_df)} 人！"
+                raw_df = pd.read_excel(uploaded_file) if uploaded_file.name.endswith(".xlsx") else pd.read_csv(uploaded_file)
+                new_df = normalize_students_df(raw_df)
+                required_cols = {"班別", "學號", "姓名", "性別"}
+                missing_cols = required_cols - set(new_df.columns)
+                if missing_cols:
+                    st.error(f"❌ 上傳檔案缺少必要欄位：{', '.join(sorted(missing_cols))}（需包含：班別、學號、姓名、性別）")
                 else:
-                    st.session_state["quota_saved_banner"] = f"✅ 學生名冊已儲存於本機（共 {len(new_df)} 人），但雲端同步未成功，請檢查 GAS 設定。"
-                st.rerun()
+                    synced = save_students_to_disk(new_df)
+                    if synced:
+                        st.session_state["quota_saved_banner"] = f"🎉 學生名冊已永久儲存並同步至 Google Drive，共 {len(new_df)} 人！"
+                    else:
+                        st.session_state["quota_saved_banner"] = f"✅ 學生名冊已儲存於本機（共 {len(new_df)} 人），但雲端同步未成功，請檢查 GAS 設定。"
+                    st.rerun()
 
             if has_students:
                 c_info, c_del = st.columns([4, 1])
@@ -2203,7 +2253,7 @@ else:
                     for ev in ev_list: quotas[f"{r['班別']}_男_{ev}"] = int(r[ev])
                 for _, r in ed_girls.iterrows():
                     for ev in ev_list: quotas[f"{r['班別']}_女_{ev}"] = int(r[ev])
-                
+
                 quotas[f"relay_g{target_grade}_min_b"] = int(r_b_min)
                 quotas[f"relay_g{target_grade}_min_g"] = int(r_g_min)
                 for _, r in ed_relay_class.iterrows(): quotas[f"relay_enabled_{r['班別']}"] = bool(r["開放接力報名"])
@@ -2271,7 +2321,7 @@ else:
             class_df = df_stu[df_stu["班別"] == c_pick].sort_values(by="學號")
             quotas = get_quota_matrix()
             relay_eid, relay_item_name = get_grade_relay_info(grade)
-            
+
             saved_reg = load_class_reg(c_pick)
             saved_reg_map = {str(r["學號"]): r["項目"] for r in saved_reg}
 
@@ -2304,10 +2354,18 @@ else:
                     current_selections[sid] = cur_val
 
                 live_counts = {"男": {ev: 0 for ev in events}, "女": {ev: 0 for ev in events}}
+                invalid_gender_rows = []
                 for _, s in class_df.iterrows():
-                    sid, g = str(s["學號"]), str(s["性別"])
+                    sid = str(s["學號"])
+                    g = normalize_gender(s["性別"])
+                    if g not in live_counts:
+                        invalid_gender_rows.append(f"{sid}號 {s['姓名']}（性別：{s['性別']}）")
+                        continue
                     cur_val = current_selections.get(sid, "-- 不參賽 --")
                     if cur_val in events: live_counts[g][cur_val] += 1
+
+                if invalid_gender_rows:
+                    st.warning("⚠️ 以下學生性別格式無法辨識（應為「男」或「女」），請檢查名冊：" + "、".join(invalid_gender_rows))
 
                 st.markdown("##### 📊 本班各項目名額即時動態看板：")
                 board_tabs = st.tabs(["👦 男子組名額狀態", "👧 女子組名額狀態"])
@@ -2326,7 +2384,10 @@ else:
                 records_to_save = []
 
                 for _, s in class_df.iterrows():
-                    sid, name, g = str(s["學號"]), str(s["姓名"]), str(s["性別"])
+                    sid, name, g = str(s["學號"]), str(s["姓名"]), normalize_gender(s["性別"])
+                    if g not in live_counts:
+                        st.warning(f"⚠️ 【{sid}號】{name} 性別為「{s['性別']}」，略過顯示，請修正學生名冊。")
+                        continue
                     cur_chosen = current_selections.get(sid, "-- 不參賽 --")
 
                     available_events = []
@@ -2388,12 +2449,12 @@ else:
                 min_b = int(quotas.get(f"relay_g{grade}_min_b", cfg.get("relay_min_boys", 1)))
                 min_g = int(quotas.get(f"relay_g{grade}_min_g", cfg.get("relay_min_girls", 1)))
                 st.info(f"📋 **大會規則**：4 位正選中，男生最少 **{min_b}** 人，女生最少 **{min_g}** 人。棒次完全自由自選。")
-                
+
                 saved_relay = load_class_relay(c_pick) or {}
                 saved_legs = saved_relay.get("legs", ["", "", "", ""])
 
                 names_opts = ["-- 請選擇 --"] + [f"{r['學號']}號 {r['姓名']} ({r['性別']})" for _, r in class_df.iterrows()]
-                
+
                 def get_leg_default_idx(leg_idx):
                     if leg_idx < len(saved_legs):
                         target = saved_legs[leg_idx]
@@ -2411,7 +2472,7 @@ else:
                 c_sb, c_sg = st.columns(2)
                 b_pool = ["-- 無 --"] + [f"{r['學號']}號 {r['姓名']}" for _, r in class_df[class_df["性別"] == "男"].iterrows()]
                 g_pool = ["-- 無 --"] + [f"{r['學號']}號 {r['姓名']}" for _, r in class_df[class_df["性別"] == "女"].iterrows()]
-                
+
                 sb_def_idx = b_pool.index(saved_relay.get("sub_b")) if saved_relay.get("sub_b") in b_pool else 0
                 sg_def_idx = g_pool.index(saved_relay.get("sub_g")) if saved_relay.get("sub_g") in g_pool else 0
 
@@ -2449,7 +2510,7 @@ else:
         st.title("⚙️ 體育科主任：自動排線與線上微調")
         event_options = [f"{eid} ｜ {mname}" for eid, mname in sorted(MASTER_EVENTS.items())]
         selected_event_str = st.selectbox("🎯 請選擇要檢視或微調的場次", event_options)
-        
+
         sel_eid = int(selected_event_str.split(" ｜ ")[0])
         sel_ename = selected_event_str.split(" ｜ ")[1]
         meta = EVENT_META.get(sel_eid, {})
@@ -2658,7 +2719,7 @@ else:
             if is_heat:
                 st.subheader(f"🏃 【場次 {t_eid} 初賽】{t_ename} 成績錄入（依組別排列）")
                 st.info(
-                    f"💡 **初賽規則**：**不予評分**！請在各組別標籤中鍵入選手秒數（例: `1654` $\rightarrow$ `16.54秒`）。\n"
+                    f"💡 **初賽規則**：**不予評分**！請在各組別標籤中鍵入選手秒數（例: `1654` → `16.54秒`）。\n"
                     f"點擊「跨組別綜合排名」後，系統按時間總排行，前 8 名依種子線道 (3,4,5,6,7,2,1,8) 推入【場次 {final_target_eid} 決賽】。"
                 )
 
@@ -2703,7 +2764,7 @@ else:
                             "班別": r["班別"], "學號": r["學號"], "姓名": r["姓名"],
                             "秒數": sec_v, "大會成績": disp_s
                         })
-                    
+
                     res_df = pd.DataFrame(parsed_rows)
                     v_runners = res_df[res_df["秒數"].notna()].sort_values(by="秒數").reset_index(drop=True)
                     v_runners["名次"] = v_runners.index + 1
@@ -3077,7 +3138,7 @@ else:
     # ----------------------------------------------------
     elif menu == "⚙️ 大會全域設定":
         st.title("⚙️ 體育科主任：大會全域設定與同步中樞")
-        
+
         st.subheader("🏫 大會基本規程設定")
         c_g1, c_g2 = st.columns(2)
         with c_g1:
@@ -3086,11 +3147,11 @@ else:
         with c_g2:
             s_sess = st.text_input("運動會屆別／年度", value=cfg["session_title"])
             min_g = st.number_input("接力正選女生預設最低人數", min_value=0, max_value=3, value=int(cfg.get("relay_min_girls", 1)))
-        
+
         st.write("---")
         st.subheader("🌐 【方案一】Google Workspace 雲端即時雙向同步設定")
         st.info("💡 系統已內建學校專屬 GAS API 網址，配額、名冊、報名及成績都會自動雙向同步至 Google Drive。")
-        
+
         gas_url_input = st.text_input(
             "Google Apps Script 網頁應用程式網址 (Web App URL)",
             value=cfg.get("gas_api_url", DEFAULT_GAS_API_URL),
@@ -3143,7 +3204,7 @@ else:
                 "registrations": load_all_registrations().to_dict(orient="records")
             }
             json_backup_bytes = json.dumps(all_backup_data, ensure_ascii=False, indent=2).encode('utf-8')
-            
+
             st.download_button(
                 label="📥 匯出大會全量備份包 (.json)",
                 data=json_backup_bytes,
