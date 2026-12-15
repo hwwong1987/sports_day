@@ -2570,48 +2570,96 @@ else:
                 st.success(f"🎉 【場次 {sel_eid}】田賽次序已定稿並同步雲端！")
 
         elif meta.get("type") == "track" and (meta.get("stage") == "heat" or not meta.get("heat_source_id")):
-            st.info("💡 規則：A班-1線、B班-2線、C班-3線、D班-4線、E班-5線。同班學號小者入第 1 組，大者入第 2 組。主任可微調各組線道。")
-            custom_df = load_custom_schedule(sel_eid)
-            if custom_df is None or st.button("🔄 重新從各班報名名冊一鍵自動排線"):
-                custom_df = generate_auto_track_schedule(sel_eid, sel_ename)
+            st.info("💡 規則：A班-1線、B班-2線、C班-3線、D班-4線、E班-5線。主任可直接在下表自由修改「組別」與「線道 (1–8)」，系統會即時檢查各組線道是否衝突。")
 
-            unique_heats = sorted(custom_df["組別"].unique())
-            heat_edit_tabs = st.tabs([f"📋 {h} 道次" for h in unique_heats])
-            all_edited_parts = []
+            if f"sch_saved_msg_{sel_eid}" in st.session_state:
+                st.success(st.session_state.pop(f"sch_saved_msg_{sel_eid}"))
 
-            has_lane_conflict = False
-            for h_idx, h_name in enumerate(unique_heats):
-                with heat_edit_tabs[h_idx]:
-                    sub_df = custom_df[custom_df["組別"] == h_name].sort_values(by="線道").reset_index(drop=True)
-                    ed_sub = st.data_editor(
-                        sub_df,
-                        column_config={
-                            "組別": st.column_config.TextColumn(disabled=True),
-                            "線道": st.column_config.NumberColumn("線道 (1-8)", min_value=1, max_value=8, step=1),
-                            "班別": st.column_config.TextColumn(disabled=True),
-                            "學號": st.column_config.TextColumn(disabled=True),
-                            "姓名": st.column_config.TextColumn(disabled=True),
-                        },
-                        hide_index=True,
-                        use_container_width=True,
-                        key=f"sch_heat_ed_{sel_eid}_{h_name}"
-                    )
-                    all_edited_parts.append(ed_sub)
+            sch_ver = st.session_state.get(f"sch_ver_{sel_eid}", 0)
 
-                    valid_runners = ed_sub[ed_sub["姓名"] != "（尚無報名）"]
-                    dups = valid_runners["線道"].value_counts()
-                    c_lanes = dups[dups > 1].index.tolist()
+            if st.button("🔄 重新從各班報名名冊一鍵自動排線", key=f"btn_reset_sch_{sel_eid}"):
+                st.session_state[f"sch_draft_{sel_eid}"] = generate_auto_track_schedule(sel_eid, sel_ename)
+                st.session_state[f"sch_ver_{sel_eid}"] = sch_ver + 1
+                st.rerun()
+
+            if f"sch_draft_{sel_eid}" in st.session_state:
+                custom_df = st.session_state[f"sch_draft_{sel_eid}"].copy()
+            else:
+                custom_df = load_custom_schedule(sel_eid)
+                if custom_df is None:
+                    custom_df = generate_auto_track_schedule(sel_eid, sel_ename)
+
+            def _heat_sort_key(val):
+                s = str(val)
+                digits = "".join(ch for ch in s if ch.isdigit())
+                return (0, int(digits), s) if digits else (1, 0, s)
+
+            custom_df = custom_df.copy()
+            custom_df["_h_sort"] = custom_df["組別"].apply(_heat_sort_key)
+            custom_df = custom_df.sort_values(by=["_h_sort", "線道"]).drop(columns=["_h_sort"]).reset_index(drop=True)
+
+            existing_heats = sorted(custom_df["組別"].dropna().astype(str).unique().tolist(), key=_heat_sort_key)
+            max_heat_num = max(
+                [int("".join(ch for ch in h if ch.isdigit())) for h in existing_heats if any(ch.isdigit() for ch in h)] or [2]
+            )
+            heat_options = sorted(
+                list(dict.fromkeys(existing_heats + [f"組別{i}" for i in range(1, max(max_heat_num + 2, 5))])),
+                key=_heat_sort_key
+            )
+
+            edited_track = st.data_editor(
+                custom_df[["組別", "線道", "班別", "學號", "姓名"]],
+                column_config={
+                    "組別": st.column_config.SelectboxColumn("組別 (可換組)", options=heat_options, required=True),
+                    "線道": st.column_config.NumberColumn("線道 (1-8)", min_value=1, max_value=8, step=1, required=True),
+                    "班別": st.column_config.TextColumn(disabled=True),
+                    "學號": st.column_config.TextColumn(disabled=True),
+                    "姓名": st.column_config.TextColumn(disabled=True),
+                },
+                hide_index=True,
+                use_container_width=True,
+                key=f"sch_track_all_{sel_eid}_{sch_ver}"
+            )
+
+            has_conflict = False
+            valid_runners = edited_track[edited_track["姓名"] != "（尚無報名）"].copy()
+
+            if valid_runners["組別"].isna().any() or (valid_runners["組別"].astype(str).str.strip() == "").any() or valid_runners["線道"].isna().any():
+                st.error("❌ 警告：有選手的「組別」或「線道」尚未填寫，請補齊後再儲存。")
+                has_conflict = True
+            else:
+                for h_name in sorted(valid_runners["組別"].astype(str).unique(), key=_heat_sort_key):
+                    sub_v = valid_runners[valid_runners["組別"].astype(str) == h_name]
+                    dups = sub_v["線道"].astype(int).value_counts()
+                    c_lanes = sorted(dups[dups > 1].index.tolist())
                     if c_lanes:
-                        st.error(f"❌ 警告：【{h_name}】的第 {c_lanes} 線道有重複選手！請調開線道。")
-                        has_lane_conflict = True
+                        st.error(f"❌ 警告：【{h_name}】的第 {c_lanes} 線道有重複選手！請調開線道或更換組別。")
+                        has_conflict = True
 
-            combined_edited_track = pd.concat(all_edited_parts, ignore_index=True)
+            preview_heats = sorted(edited_track["組別"].dropna().astype(str).unique(), key=_heat_sort_key)
+            if preview_heats:
+                st.markdown("##### 👀 各組道次即時預覽")
+                prev_tabs = st.tabs([f"📋 {h}（{len(valid_runners[valid_runners['組別'].astype(str) == h])}人）" for h in preview_heats])
+                for p_idx, h_name in enumerate(preview_heats):
+                    with prev_tabs[p_idx]:
+                        sub_p = edited_track[edited_track["組別"].astype(str) == h_name].sort_values(by="線道")
+                        st.dataframe(sub_p[["線道", "班別", "學號", "姓名"]], hide_index=True, use_container_width=True)
 
-            if not has_lane_conflict:
+            if not has_conflict:
                 st.success("✅ 所有組別與線道設定良好，無重複衝突。")
-                if st.button(f"🚀 確認定稿並儲存【場次 {sel_eid}】排線", type="primary"):
-                    save_custom_schedule(sel_eid, combined_edited_track.sort_values(by=["組別", "線道"]).reset_index(drop=True))
-                    st.success(f"🎉 【場次 {sel_eid}】徑賽分組排線已定稿並同步雲端！")
+                if st.button(f"🚀 確認定稿並儲存【場次 {sel_eid}】排線", type="primary", key=f"save_track_{sel_eid}"):
+                    to_save = edited_track.copy()
+                    to_save["線道"] = pd.to_numeric(to_save["線道"], errors="coerce").fillna(1).astype(int)
+                    to_save["_h_sort"] = to_save["組別"].apply(_heat_sort_key)
+                    to_save = to_save.sort_values(by=["_h_sort", "線道"]).drop(columns=["_h_sort"]).reset_index(drop=True)
+                    synced = save_custom_schedule(sel_eid, to_save)
+                    st.session_state.pop(f"sch_draft_{sel_eid}", None)
+                    st.session_state[f"sch_ver_{sel_eid}"] = sch_ver + 1
+                    if synced:
+                        st.session_state[f"sch_saved_msg_{sel_eid}"] = f"🎉 【場次 {sel_eid}】徑賽分組排線已定稿並同步雲端！"
+                    else:
+                        st.session_state[f"sch_saved_msg_{sel_eid}"] = f"✅ 【場次 {sel_eid}】排線已存於本機（雲端同步失敗，請檢查 GAS 設定）。"
+                    st.rerun()
         else:
             st.subheader(f"🏁 【場次 {sel_eid}】{sel_ename} 決賽道次")
             t_data_temp = get_tournament_results()
