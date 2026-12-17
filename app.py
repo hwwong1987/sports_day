@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 import json
 import os
+import unicodedata
 import requests
 from docx import Document
 from docx.shared import Inches, Pt, RGBColor
@@ -332,7 +333,7 @@ def pull_full_state_from_cloud(force=False):
                         with open(os.path.join(REG_DATA_DIR, f"relay_{c_nm}.json"), "w", encoding="utf-8") as f:
                             json.dump(r_dict, f, ensure_ascii=False, indent=2)
 
-                # 7. 排線與出場次序
+                # 7. 排線、出場次序與田賽原始試跳紀錄
                 sch_m = data.get("schedules_map")
                 if isinstance(sch_m, dict):
                     for eid_str, s_recs in sch_m.items():
@@ -1539,9 +1540,46 @@ def save_custom_schedule(eid, df):
 def load_custom_schedule(eid):
     path = os.path.join(SCHEDULES_DIR, f"sch_{eid}.json")
     if os.path.exists(path):
-        try: return pd.read_json(path)
-        except: return None
+        try:
+            df = pd.read_json(path)
+            if df is None or df.empty:
+                return None
+            return df
+        except Exception:
+            return None
     return None
+
+def _clean_attempt_str(v):
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return ""
+    s = str(v).strip()
+    return "" if s.lower() in ["none", "nan"] else s
+
+def save_field_attempts(eid, df_attempts):
+    path = os.path.join(SCHEDULES_DIR, f"sch_fieldres_{eid}.json")
+    records = []
+    for _, r in df_attempts.iterrows():
+        records.append({
+            "班別": str(r.get("班別", "")).strip().upper(),
+            "學號": str(r.get("學號", "")).strip(),
+            "姓名": str(r.get("姓名", "")).strip(),
+            "第一次": _clean_attempt_str(r.get("第一次", "")),
+            "第二次": _clean_attempt_str(r.get("第二次", "")),
+        })
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False, indent=2)
+
+def load_field_attempts(eid):
+    path = os.path.join(SCHEDULES_DIR, f"sch_fieldres_{eid}.json")
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+    return []
 
 def get_tournament_results():
     if os.path.exists(RESULTS_FILE):
@@ -1554,8 +1592,8 @@ def save_tournament_results(data):
 
 def parse_track_time(raw_val):
     if raw_val is None: return None, ""
-    s = str(raw_val).strip().upper()
-    if not s or s == "NAN": return None, ""
+    s = unicodedata.normalize("NFKC", str(raw_val)).strip().upper()
+    if not s or s in ["NAN", "NONE"]: return None, ""
     if s in ["DNS", "DQ", "DNF", "X", "-", "棄權", "犯規"]: return None, s
     clean_s = s.replace("秒", "").replace('"', "").replace("'", "").replace("S", "")
     try:
@@ -1565,48 +1603,97 @@ def parse_track_time(raw_val):
         return None, s
 
 def parse_field_attempt(val):
-    if val is None: return np.nan
-    s = str(val).strip().upper()
-    if not s or s in ["-", "DNS", "棄權"]: return np.nan
-    if s in ["X", "DQ", "犯規"]: return 0.0
-    try: return float(s)
-    except ValueError: return np.nan
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return np.nan, False
+    s = unicodedata.normalize("NFKC", str(val)).strip().upper()
+    if not s or s in ["-", "DNS", "棄權", "NAN", "NONE"]:
+        return np.nan, False
+    if s in ["X", "DQ", "犯規"]:
+        return 0.0, False
+    is_cm = any(u in s for u in ["CM", "公分", "厘米"])
+    for unit in ["CM", "公分", "厘米", "公尺", "米", "M"]:
+        s = s.replace(unit, "")
+    s = s.strip()
+    try:
+        num = float(s)
+        if num < 0:
+            return np.nan, True
+        if is_cm:
+            num = round(num / 100.0, 4)
+        return num, False
+    except ValueError:
+        return np.nan, True
 
 def process_field_event_results(athletes_df):
-    df = athletes_df.copy()
-    df["試1_數值"] = df["第一次"].apply(parse_field_attempt)
-    df["試2_數值"] = df["第二次"].apply(parse_field_attempt)
-    df["最佳成績"] = df[["試1_數值", "試2_數值"]].max(axis=1)
-    df["次佳成績"] = df[["試1_數值", "試2_數值"]].min(axis=1)
+    expected_cols = ["出場次序", "班別", "學號", "姓名", "第一次", "第二次"]
+    if athletes_df is None or athletes_df.empty:
+        return pd.DataFrame(columns=["名次", "出場次序", "班別", "學號", "姓名", "第一次", "第二次", "最佳成績", "次佳成績", "得分"]), []
 
-    valid_mask = df["最佳成績"].notna() & (df["最佳成績"] > 0)
+    df = athletes_df.copy()
+    for col in expected_cols:
+        if col not in df.columns:
+            df[col] = ""
+
+    p1 = df["第一次"].apply(parse_field_attempt)
+    p2 = df["第二次"].apply(parse_field_attempt)
+    df["試1_數值"] = p1.apply(lambda x: x[0])
+    df["試2_數值"] = p2.apply(lambda x: x[0])
+
+    bad_inputs = []
+    for idx, row in df.iterrows():
+        if p1.loc[idx][1]:
+            bad_inputs.append(f"{row['班別']} {row['姓名']}（第1次：{row['第一次']}）")
+        if p2.loc[idx][1]:
+            bad_inputs.append(f"{row['班別']} {row['姓名']}（第2次：{row['第二次']}）")
+
+    a1 = df["試1_數值"].fillna(0.0)
+    a2 = df["試2_數值"].fillna(0.0)
+    df["最佳成績"] = np.maximum(a1, a2)
+    df["次佳成績"] = np.minimum(a1, a2)
+
+    valid_mask = df["最佳成績"] > 0
     df_valid = df[valid_mask].copy()
     df_invalid = df[~valid_mask].copy()
 
-    df_valid.sort_values(by=["最佳成績", "次佳成績"], ascending=[False, False], inplace=True)
-    df_valid.reset_index(drop=True, inplace=True)
-    df_valid["名次"] = df_valid.index + 1
-    df_valid["得分"] = df_valid["名次"].map(POINT_SYSTEM).fillna(0).astype(int)
+    if not df_valid.empty:
+        df_valid.sort_values(by=["最佳成績", "次佳成績"], ascending=[False, False], inplace=True)
+        df_valid.reset_index(drop=True, inplace=True)
+        df_valid["名次"] = (
+            df_valid[["最佳成績", "次佳成績"]]
+            .apply(tuple, axis=1)
+            .rank(method="min", ascending=False)
+            .astype(int)
+        )
+        df_valid["得分"] = df_valid["名次"].map(POINT_SYSTEM).fillna(0).astype(int)
+    else:
+        df_valid["名次"] = pd.Series(dtype=object)
+        df_valid["得分"] = pd.Series(dtype=int)
 
+    df_invalid["最佳成績"] = np.nan
+    df_invalid["次佳成績"] = np.nan
     df_invalid["名次"] = "-"
     df_invalid["得分"] = 0
+
     final_df = pd.concat([df_valid, df_invalid], ignore_index=True)
-    return final_df.drop(columns=["試1_數值", "試2_數值", "次佳成績"])
+    return final_df.drop(columns=["試1_數值", "試2_數值"]), bad_inputs
 
 def generate_auto_track_schedule(eid, ename):
-    g_num = get_grade_digit(ename)
-    g = int(g_num)
-    gender = "男" if "男子" in ename else ("女" if "女子" in ename else "混合")
+    meta = EVENT_META.get(eid, {})
+    g = int(meta.get("grade", get_grade_digit(ename)))
+    g_num = str(g)
+    gender = meta.get("gender", "男" if "男子" in ename else ("女" if "女子" in ename else "混合"))
 
-    clean_item = ename
-    for pfx in ["一年級", "二年級", "三年級", "四年級", "五年級", "六年級", "男子", "女子", "(決賽)"]:
-        clean_item = clean_item.replace(pfx, "")
+    clean_item = meta.get("item_name", "")
+    if not clean_item:
+        clean_item = ename
+        for pfx in ["一年級", "二年級", "三年級", "四年級", "五年級", "六年級", "男子", "女子", "(決賽)"]:
+            clean_item = clean_item.replace(pfx, "")
 
     df_reg = load_all_registrations()
     matches = df_reg[
         (df_reg["性別"] == gender) &
-        (df_reg["項目"] == clean_item) &
-        (df_reg["班別"].str.startswith(str(g), na=False))
+        (df_reg["項目"].astype(str).str.strip() == clean_item.strip()) &
+        (df_reg["班別"].astype(str).str.strip().str.startswith(g_num, na=False))
     ].copy()
 
     lane_map = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
@@ -1630,19 +1717,22 @@ def generate_auto_track_schedule(eid, ename):
     return res_df.sort_values(by=["組別", "線道"]).reset_index(drop=True)
 
 def generate_auto_field_schedule(eid, ename):
-    g_num = get_grade_digit(ename)
-    g = int(g_num)
-    gender = "男" if "男子" in ename else ("女" if "女子" in ename else "混合")
+    meta = EVENT_META.get(eid, {})
+    g = int(meta.get("grade", get_grade_digit(ename)))
+    g_num = str(g)
+    gender = meta.get("gender", "男" if "男子" in ename else ("女" if "女子" in ename else "混合"))
 
-    clean_item = ename
-    for pfx in ["一年級", "二年級", "三年級", "四年級", "五年級", "六年級", "男子", "女子"]:
-        clean_item = clean_item.replace(pfx, "")
+    clean_item = meta.get("item_name", "")
+    if not clean_item:
+        clean_item = ename
+        for pfx in ["一年級", "二年級", "三年級", "四年級", "五年級", "六年級", "男子", "女子"]:
+            clean_item = clean_item.replace(pfx, "")
 
     df_reg = load_all_registrations()
     matches = df_reg[
         (df_reg["性別"] == gender) &
-        (df_reg["項目"] == clean_item) &
-        (df_reg["班別"].str.startswith(str(g), na=False))
+        (df_reg["項目"].astype(str).str.strip() == clean_item.strip()) &
+        (df_reg["班別"].astype(str).str.strip().str.startswith(g_num, na=False))
     ].copy()
 
     rows = []
@@ -1697,13 +1787,13 @@ def auto_compile_events_from_database():
 
         elif e_type == "field":
             sch = load_custom_schedule(eid)
-            if sch is None: sch = generate_auto_field_schedule(eid, ename)
+            if sch is None or "姓名" not in sch.columns: sch = generate_auto_field_schedule(eid, ename)
             athletes = [f"{r['班別']}{r['姓名']}" for _, r in sch.iterrows() if r["姓名"] != "（尚無報名）"]
             events_data.append({"id": str(eid), "name": ename, "type": "field", "athletes": athletes})
 
         elif e_type == "track" and e_stage == "heat":
             sch = load_custom_schedule(eid)
-            if sch is None: sch = generate_auto_track_schedule(eid, ename)
+            if sch is None or "姓名" not in sch.columns: sch = generate_auto_track_schedule(eid, ename)
             header = ["組別", "線道1", "線道2", "線道3", "線道4", "線道5", "線道6", "線道7", "線道8"]
             grid = [header]
             for grp_name, grp_df in sch.groupby("組別"):
@@ -1725,7 +1815,7 @@ def auto_compile_events_from_database():
                 events_data.append({"id": str(eid), "name": ename, "type": "track", "grid": [header, row]})
             else:
                 sch = load_custom_schedule(eid)
-                if sch is None: sch = generate_auto_track_schedule(eid, ename)
+                if sch is None or "姓名" not in sch.columns: sch = generate_auto_track_schedule(eid, ename)
                 header = ["組別", "線道1", "線道2", "線道3", "線道4", "線道5", "線道6", "線道7", "線道8"]
                 grid = [header]
                 for grp_name, grp_df in sch.groupby("組別"):
@@ -1858,12 +1948,12 @@ def render_spectator_dashboard(cfg):
             st.dataframe(sch_relay[["線道", "班別", "第1棒", "第2棒", "第3棒", "第4棒"]], hide_index=True, use_container_width=True)
         elif meta.get("type") == "field":
             sch_field = load_custom_schedule(p_eid)
-            if sch_field is None: sch_field = generate_auto_field_schedule(p_eid, p_ename)
+            if sch_field is None or "姓名" not in sch_field.columns: sch_field = generate_auto_field_schedule(p_eid, p_ename)
             valid_field = sch_field[sch_field["姓名"] != "（尚無報名）"]
             st.dataframe(valid_field[["出場次序", "班別", "學號", "姓名"]], hide_index=True, use_container_width=True)
         elif meta.get("type") == "track" and meta.get("stage") == "heat":
             sch_track = load_custom_schedule(p_eid)
-            if sch_track is None: sch_track = generate_auto_track_schedule(p_eid, p_ename)
+            if sch_track is None or "姓名" not in sch_track.columns: sch_track = generate_auto_track_schedule(p_eid, p_ename)
             track_heats = sorted(sch_track["組別"].unique())
             heat_tabs = st.tabs([f"🏃 {h}" for h in track_heats])
             for h_i, h_nm in enumerate(track_heats):
@@ -1882,7 +1972,7 @@ def render_spectator_dashboard(cfg):
                     st.warning("⏳ 此場為徑賽決賽，初賽完賽後將即時自動排入決賽種子道次！")
             else:
                 sch_track = load_custom_schedule(p_eid)
-                if sch_track is None: sch_track = generate_auto_track_schedule(p_eid, p_ename)
+                if sch_track is None or "姓名" not in sch_track.columns: sch_track = generate_auto_track_schedule(p_eid, p_ename)
                 track_heats = sorted(sch_track["組別"].unique())
                 for h_nm in track_heats:
                     sub_h = sch_track[sch_track["組別"] == h_nm].sort_values(by="線道")
@@ -2764,7 +2854,6 @@ else:
             chosen_track = st.selectbox("🎯 選擇徑賽或接力場次", [f"{eid} ｜ {MASTER_EVENTS[eid]}" for eid in track_ids], key="track_sel")
             t_eid = int(chosen_track.split(" ｜ ")[0])
             t_ename = chosen_track.split(" ｜ ")[1]
-            t_g_num = get_grade_digit(t_ename)
             meta = EVENT_META.get(t_eid, {})
 
             is_heat = (meta.get("stage") == "heat")
@@ -2778,98 +2867,103 @@ else:
                 )
 
                 sch_track = load_custom_schedule(t_eid)
-                if sch_track is None: sch_track = generate_auto_track_schedule(t_eid, t_ename)
+                if sch_track is None or "姓名" not in sch_track.columns or sch_track[sch_track["姓名"] != "（尚無報名）"].empty:
+                    sch_track = generate_auto_track_schedule(t_eid, t_ename)
 
-                sch_track = sch_track.sort_values(by=["組別", "線道"]).reset_index(drop=True)
-                heats = sorted(sch_track["組別"].unique())
+                sch_track = sch_track[sch_track["姓名"] != "（尚無報名）"].copy()
+                if sch_track.empty:
+                    st.warning(f"⚠️ 【場次 {t_eid}】{t_ename} 目前尚無學生報名，請先於「模組 2」完成各班報名。")
+                else:
+                    sch_track = sch_track.sort_values(by=["組別", "線道"]).reset_index(drop=True)
+                    heats = sorted(sch_track["組別"].unique())
 
-                heat_input_tabs = st.tabs([f"🏃 {h}" for h in heats])
-                heat_dfs = []
+                    heat_input_tabs = st.tabs([f"🏃 {h}" for h in heats])
+                    heat_dfs = []
 
-                for h_idx, h_name in enumerate(heats):
-                    with heat_input_tabs[h_idx]:
-                        sub_heat_df = sch_track[sch_track["組別"] == h_name][["組別", "線道", "班別", "學號", "姓名"]].copy()
-                        sub_heat_df["成績快打"] = ""
+                    for h_idx, h_name in enumerate(heats):
+                        with heat_input_tabs[h_idx]:
+                            sub_heat_df = sch_track[sch_track["組別"] == h_name][["組別", "線道", "班別", "學號", "姓名"]].copy()
+                            sub_heat_df["成績快打"] = ""
 
-                        ed_heat = st.data_editor(
-                            sub_heat_df,
-                            column_config={
-                                "組別": st.column_config.TextColumn(disabled=True),
-                                "線道": st.column_config.NumberColumn(disabled=True),
-                                "班別": st.column_config.TextColumn(disabled=True),
-                                "學號": st.column_config.TextColumn(disabled=True),
-                                "姓名": st.column_config.TextColumn(disabled=True),
-                                "成績快打": st.column_config.TextColumn("成績輸入 (例: 1654)", required=False)
-                            },
+                            ed_heat = st.data_editor(
+                                sub_heat_df,
+                                column_config={
+                                    "組別": st.column_config.TextColumn(disabled=True),
+                                    "線道": st.column_config.NumberColumn(disabled=True),
+                                    "班別": st.column_config.TextColumn(disabled=True),
+                                    "學號": st.column_config.TextColumn(disabled=True),
+                                    "姓名": st.column_config.TextColumn(disabled=True),
+                                    "成績快打": st.column_config.TextColumn("成績輸入 (例: 1654)", required=False)
+                                },
+                                hide_index=True,
+                                use_container_width=True,
+                                key=f"heat_runner_ed_{t_eid}_{h_name}"
+                            )
+                            heat_dfs.append(ed_heat)
+
+                    st.write("---")
+                    if st.button("⚡ 跨組別綜合排名並選拔前 8 名（依 3,4,5,6,7,2,1,8 排入決賽）", type="primary", key=f"heat_btn_{t_eid}"):
+                        all_entered_runners = pd.concat(heat_dfs, ignore_index=True)
+                        parsed_rows = []
+                        for _, r in all_entered_runners.iterrows():
+                            sec_v, disp_s = parse_track_time(r["成績快打"])
+                            parsed_rows.append({
+                                "組別": r["組別"], "線道": r["線道"],
+                                "班別": r["班別"], "學號": r["學號"], "姓名": r["姓名"],
+                                "秒數": sec_v, "大會成績": disp_s
+                            })
+
+                        res_df = pd.DataFrame(parsed_rows)
+                        v_runners = res_df[res_df["秒數"].notna()].sort_values(by="秒數").reset_index(drop=True)
+                        v_runners["名次"] = v_runners.index + 1
+
+                        def get_heat_status_and_lane(rank):
+                            if rank <= 8:
+                                assigned_lane = FINAL_SEED_LANES[rank - 1]
+                                return f"🟢 晉級決賽 (第{assigned_lane}線)", assigned_lane
+                            elif rank <= 10: return f"🟡 候補選手 R{rank-8}", None
+                            else: return "⚪ 初賽淘汰", None
+
+                        statuses = []
+                        assigned_lanes = []
+                        for r in v_runners["名次"]:
+                            st_str, ln_val = get_heat_status_and_lane(r)
+                            statuses.append(st_str)
+                            assigned_lanes.append(ln_val)
+
+                        v_runners["晉級狀態與決賽線道"] = statuses
+                        v_runners["決賽線道"] = assigned_lanes
+                        v_runners["備註"] = "初賽不評分"
+
+                        iv_runners = res_df[res_df["秒數"].isna()].copy()
+                        iv_runners["名次"] = "-"
+                        iv_runners["晉級狀態與決賽線道"] = "❌ 缺席/犯規 (無資格)"
+                        iv_runners["決賽線道"] = None
+                        iv_runners["備註"] = "初賽不評分"
+
+                        final_heat_table = pd.concat([v_runners, iv_runners], ignore_index=True)
+
+                        st.write(f"### 📋 【場次 {t_eid} 初賽】跨組別全場總排名與晉級次賽名冊：")
+                        st.dataframe(
+                            final_heat_table[["名次", "組別", "線道", "班別", "學號", "姓名", "大會成績", "晉級狀態與決賽線道", "備註"]],
                             hide_index=True,
-                            use_container_width=True,
-                            key=f"heat_runner_ed_{t_eid}_{h_name}"
+                            use_container_width=True
                         )
-                        heat_dfs.append(ed_heat)
 
-                st.write("---")
-                if st.button("⚡ 跨組別綜合排名並選拔前 8 名（依 3,4,5,6,7,2,1,8 排入決賽）", type="primary", key=f"heat_btn_{t_eid}"):
-                    all_entered_runners = pd.concat(heat_dfs, ignore_index=True)
-                    parsed_rows = []
-                    for _, r in all_entered_runners.iterrows():
-                        sec_v, disp_s = parse_track_time(r["成績快打"])
-                        parsed_rows.append({
-                            "組別": r["組別"], "線道": r["線道"],
-                            "班別": r["班別"], "學號": r["學號"], "姓名": r["姓名"],
-                            "秒數": sec_v, "大會成績": disp_s
-                        })
+                        top8_qualifiers = []
+                        for _, row in v_runners[v_runners["名次"] <= 8].iterrows():
+                            top8_qualifiers.append({
+                                "rank": int(row["名次"]),
+                                "lane": int(row["決賽線道"]),
+                                "class": str(row["班別"]),
+                                "name": str(row["姓名"]),
+                                "heat_time": str(row["大會成績"])
+                            })
 
-                    res_df = pd.DataFrame(parsed_rows)
-                    v_runners = res_df[res_df["秒數"].notna()].sort_values(by="秒數").reset_index(drop=True)
-                    v_runners["名次"] = v_runners.index + 1
-
-                    def get_heat_status_and_lane(rank):
-                        if rank <= 8:
-                            assigned_lane = FINAL_SEED_LANES[rank - 1]
-                            return f"🟢 晉級決賽 (第{assigned_lane}線)", assigned_lane
-                        elif rank <= 10: return f"🟡 候補選手 R{rank-8}", None
-                        else: return "⚪ 初賽淘汰", None
-
-                    statuses = []
-                    assigned_lanes = []
-                    for r in v_runners["名次"]:
-                        st_str, ln_val = get_heat_status_and_lane(r)
-                        statuses.append(st_str)
-                        assigned_lanes.append(ln_val)
-
-                    v_runners["晉級狀態與決賽線道"] = statuses
-                    v_runners["決賽線道"] = assigned_lanes
-                    v_runners["備註"] = "初賽不評分"
-
-                    iv_runners = res_df[res_df["秒數"].isna()].copy()
-                    iv_runners["名次"] = "-"
-                    iv_runners["晉級狀態與決賽線道"] = "❌ 缺席/犯規 (無資格)"
-                    iv_runners["決賽線道"] = None
-                    iv_runners["備註"] = "初賽不評分"
-
-                    final_heat_table = pd.concat([v_runners, iv_runners], ignore_index=True)
-
-                    st.write(f"### 📋 【場次 {t_eid} 初賽】跨組別全場總排名與晉級次賽名冊：")
-                    st.dataframe(
-                        final_heat_table[["名次", "組別", "線道", "班別", "學號", "姓名", "大會成績", "晉級狀態與決賽線道", "備註"]],
-                        hide_index=True,
-                        use_container_width=True
-                    )
-
-                    top8_qualifiers = []
-                    for _, row in v_runners[v_runners["名次"] <= 8].iterrows():
-                        top8_qualifiers.append({
-                            "rank": int(row["名次"]),
-                            "lane": int(row["決賽線道"]),
-                            "class": str(row["班別"]),
-                            "name": str(row["姓名"]),
-                            "heat_time": str(row["大會成績"])
-                        })
-
-                    if final_target_eid:
-                        t_data["qualifiers"][str(final_target_eid)] = top8_qualifiers
-                        save_tournament_results(t_data)
-                        st.success(f"🎉 初賽前 8 名已自動完成跨組別排序，並依種子線道 (3,4,5,6,7,2,1,8) 鎖定推入【場次 {final_target_eid} 決賽】！")
+                        if final_target_eid:
+                            t_data["qualifiers"][str(final_target_eid)] = top8_qualifiers
+                            save_tournament_results(t_data)
+                            st.success(f"🎉 初賽前 8 名已自動完成跨組別排序，並依種子線道 (3,4,5,6,7,2,1,8) 鎖定推入【場次 {final_target_eid} 決賽】！")
 
             else:
                 c_f_head, c_f_print = st.columns([3, 1.2])
@@ -2893,10 +2987,10 @@ else:
                 st.info(f"💡 此場為【決賽】，第 1 至 8 名將依大會規程核發 **9, 7, 6, 5, 4, 3, 2, 1 分**，並即時累計至全校班名次總榜。")
 
                 qual_list = t_data.get("qualifiers", {}).get(str(t_eid), [])
+                initial_runners = []
 
                 if qual_list:
                     st.success(f"📋 系統已自動載入從初賽脫穎而出的 8 強選手，道次已按種子規則 (3,4,5,6,7,2,1,8) 排定！")
-                    initial_runners = []
                     sorted_qual = sorted(qual_list, key=lambda x: x.get("lane", 1))
                     for q in sorted_qual:
                         initial_runners.append({
@@ -2906,129 +3000,183 @@ else:
                 elif meta.get("type") == "relay":
                     sch_relay = load_custom_schedule(t_eid)
                     if sch_relay is None: sch_relay = generate_auto_relay_schedule(t_eid, t_ename)
-                    initial_runners = []
                     for _, r in sch_relay.iterrows():
                         legs_str = f"{r['第1棒']} / {r['第2棒']} / {r['第3棒']} / {r['第4棒']}"
                         initial_runners.append({
                             "線道": int(r["線道"]), "班別": str(r["班別"]), "姓名": f"{r['班別']}接力隊",
                             "種子資訊": legs_str, "成績快打": ""
                         })
+                elif meta.get("heat_source_id"):
+                    st.warning(f"⏳ 此場為徑賽決賽，請先於【場次 {meta['heat_source_id']} 初賽】錄入成績並產生前 8 名晉級名單！")
                 else:
                     sch_track = load_custom_schedule(t_eid)
-                    if sch_track is not None:
-                        initial_runners = []
-                        for _, r in sch_track.iterrows():
-                            initial_runners.append({"線道": int(r["線道"]), "班別": str(r["班別"]), "姓名": str(r["姓名"]), "種子資訊": "決賽排線", "成績快打": ""})
-                    else:
-                        initial_runners = [
-                            {"線道": 3, "班別": f"{t_g_num}A", "姓名": "選手甲", "種子資訊": "決賽排線", "成績快打": "1532"},
-                            {"線道": 4, "班別": f"{t_g_num}B", "姓名": "選手乙", "種子資訊": "決賽排線", "成績快打": "1666"},
-                            {"線道": 5, "班別": f"{t_g_num}C", "姓名": "選手丙", "種子資訊": "決賽排線", "成績快打": "1022"},
-                            {"線道": 6, "班別": f"{t_g_num}D", "姓名": "選手丁", "種子資訊": "決賽排線", "成績快打": "1556"},
-                            {"線道": 7, "班別": f"{t_g_num}E", "姓名": "選手戊", "種子資訊": "決賽排線", "成績快打": "1855"},
-                        ]
-
-                df_track_in = st.data_editor(
-                    pd.DataFrame(initial_runners),
-                    column_config={
-                        "線道": st.column_config.NumberColumn(disabled=True),
-                        "班別": st.column_config.TextColumn(disabled=True),
-                        "姓名": st.column_config.TextColumn(disabled=True),
-                        "種子資訊": st.column_config.TextColumn(disabled=True),
-                        "成績快打": st.column_config.TextColumn("成績輸入 (例: 1654 即 16.54秒)", required=False)
-                    },
-                    hide_index=True,
-                    use_container_width=True,
-                    key=f"final_te_editor_{t_eid}"
-                )
-
-                if st.button("⚡ 解析決賽成績並核算名次積分 (9-1分)", type="primary", key=f"final_btn_{t_eid}"):
-                    parsed_rows = []
-                    for _, r in df_track_in.iterrows():
-                        sec_v, disp_s = parse_track_time(r["成績快打"])
-                        parsed_rows.append({"線道": r["線道"], "班別": r["班別"], "姓名": r["姓名"], "秒數": sec_v, "大會成績": disp_s})
-                    res_df = pd.DataFrame(parsed_rows)
-                    v_runners = res_df[res_df["秒數"].notna()].sort_values(by="秒數").reset_index(drop=True)
-                    v_runners["名次"] = v_runners.index + 1
-                    v_runners["得分"] = v_runners["名次"].map(POINT_SYSTEM).fillna(0).astype(int)
-
-                    iv_runners = res_df[res_df["秒數"].isna()].copy()
-                    iv_runners["名次"] = "-"
-                    iv_runners["得分"] = 0
-                    final_track_res = pd.concat([v_runners, iv_runners], ignore_index=True)
-
-                    st.write(f"### 🏆 【場次 {t_eid} 決賽】最終成績與團體積分榜：")
-                    st.dataframe(final_track_res[["名次", "線道", "班別", "姓名", "大會成績", "得分"]], hide_index=True, use_container_width=True)
-
-                    t_data["results"] = [r for r in t_data["results"] if str(r.get("event_id")) != str(t_eid)]
-                    for _, row in final_track_res[final_track_res["得分"] > 0].iterrows():
-                        t_data["results"].append({
-                            "event_id": t_eid, "event_name": t_ename,
-                            "rank": int(row["名次"]), "class": str(row["班別"]).strip().upper(),
-                            "points": int(row["得分"])
+                    if sch_track is None or "姓名" not in sch_track.columns or sch_track[sch_track["姓名"] != "（尚無報名）"].empty:
+                        sch_track = generate_auto_track_schedule(t_eid, t_ename)
+                    valid_sch = sch_track[sch_track["姓名"] != "（尚無報名）"].sort_values(by=["組別", "線道"])
+                    for _, r in valid_sch.iterrows():
+                        initial_runners.append({
+                            "線道": int(r["線道"]), "班別": str(r["班別"]), "姓名": str(r["姓名"]),
+                            "種子資訊": str(r.get("組別", "直接決賽")), "成績快打": ""
                         })
-                    save_tournament_results(t_data)
-                    st.success(f"🎉 【場次 {t_eid} 決賽】成績已確認，團體分數已即時累計入全校班名次榜！")
+                    if not initial_runners:
+                        st.warning(f"⚠️ 【場次 {t_eid}】{t_ename} 目前尚無學生報名，請先於「模組 2」完成各班報名。")
+
+                if initial_runners:
+                    df_track_in = st.data_editor(
+                        pd.DataFrame(initial_runners),
+                        column_config={
+                            "線道": st.column_config.NumberColumn(disabled=True),
+                            "班別": st.column_config.TextColumn(disabled=True),
+                            "姓名": st.column_config.TextColumn(disabled=True),
+                            "種子資訊": st.column_config.TextColumn(disabled=True),
+                            "成績快打": st.column_config.TextColumn("成績輸入 (例: 1654 即 16.54秒)", required=False)
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                        key=f"final_te_editor_{t_eid}"
+                    )
+
+                    if st.button("⚡ 解析決賽成績並核算名次積分 (9-1分)", type="primary", key=f"final_btn_{t_eid}"):
+                        parsed_rows = []
+                        for _, r in df_track_in.iterrows():
+                            sec_v, disp_s = parse_track_time(r["成績快打"])
+                            parsed_rows.append({"線道": r["線道"], "班別": r["班別"], "姓名": r["姓名"], "秒數": sec_v, "大會成績": disp_s})
+                        res_df = pd.DataFrame(parsed_rows)
+                        v_runners = res_df[res_df["秒數"].notna()].sort_values(by="秒數").reset_index(drop=True)
+                        v_runners["名次"] = v_runners.index + 1
+                        v_runners["得分"] = v_runners["名次"].map(POINT_SYSTEM).fillna(0).astype(int)
+
+                        iv_runners = res_df[res_df["秒數"].isna()].copy()
+                        iv_runners["名次"] = "-"
+                        iv_runners["得分"] = 0
+                        final_track_res = pd.concat([v_runners, iv_runners], ignore_index=True)
+
+                        st.write(f"### 🏆 【場次 {t_eid} 決賽】最終成績與團體積分榜：")
+                        st.dataframe(final_track_res[["名次", "線道", "班別", "姓名", "大會成績", "得分"]], hide_index=True, use_container_width=True)
+
+                        t_data["results"] = [r for r in t_data["results"] if str(r.get("event_id")) != str(t_eid)]
+                        for _, row in final_track_res[final_track_res["得分"] > 0].iterrows():
+                            t_data["results"].append({
+                                "event_id": t_eid, "event_name": t_ename,
+                                "rank": int(row["名次"]), "class": str(row["班別"]).strip().upper(),
+                                "points": int(row["得分"])
+                            })
+                        save_tournament_results(t_data)
+                        st.success(f"🎉 【場次 {t_eid} 決賽】成績已確認，團體分數已即時累計入全校班名次榜！")
 
         with tab_field:
             st.subheader("🎯 田賽決賽成績錄入 (每人2次試投/跳機會)")
-            st.info("📋 **規則指引**：田賽直接為決賽，每人 2 次試跳／試擲機會。系統取最佳成績判定名次，前 8 名給予 9 至 1 分。")
+            st.info("📋 **規則指引**：田賽直接為決賽，每人 2 次試跳／試擲機會（可輸入如 `2.45`、`2.45m`、`2.45米`、`X` 犯規、`-` 缺席）。系統取最佳成績判定名次，平手比次佳成績，前 8 名給予 9 至 1 分。")
             field_ids = [eid for eid in sorted(MASTER_EVENTS.keys()) if EVENT_META.get(eid, {}).get("type") == "field"]
             chosen_field = st.selectbox("🎯 選擇田賽場次", [f"{eid} ｜ {MASTER_EVENTS[eid]}" for eid in field_ids], key="field_sel")
             f_eid = int(chosen_field.split(" ｜ ")[0])
             f_ename = chosen_field.split(" ｜ ")[1]
-            f_g_num = get_grade_digit(f_ename)
 
-            sch_field = load_custom_schedule(f_eid)
-            if sch_field is not None:
-                sample_field_roster = []
-                for _, r in sch_field.iterrows():
-                    if r["姓名"] != "（尚無報名）":
-                        sample_field_roster.append({
-                            "出場次序": int(r["出場次序"]), "班別": str(r["班別"]), "學號": str(r["學號"]), "姓名": str(r["姓名"]),
-                            "第一次": "", "第二次": ""
-                        })
+            c_f_info, c_f_sync = st.columns([3, 1.5])
+            with c_f_sync:
+                if st.button("🔄 重新同步此場次最新報名名單", key=f"f_sync_btn_{f_eid}", use_container_width=True):
+                    st.session_state[f"fe_force_auto_{f_eid}"] = True
+                    st.session_state[f"fe_ver_{f_eid}"] = st.session_state.get(f"fe_ver_{f_eid}", 0) + 1
+                    st.rerun()
+
+            if st.session_state.get(f"fe_force_auto_{f_eid}", False):
+                sch_field = generate_auto_field_schedule(f_eid, f_ename)
             else:
-                sample_field_roster = [
-                    {"出場次序": 1, "班別": f"{f_g_num}A", "學號": "03", "姓名": "陳芷澄", "第一次": "2.35", "第二次": "2.48"},
-                    {"出場次序": 2, "班別": f"{f_g_num}A", "學號": "12", "姓名": "林秀美", "第一次": "2.48", "第二次": "2.40"},
-                    {"出場次序": 3, "班別": f"{f_g_num}B", "學號": "05", "姓名": "劉曦儀", "第一次": "2.10", "第二次": "X"},
-                    {"出場次序": 4, "班別": f"{f_g_num}B", "學號": "08", "姓名": "彭一心", "第一次": "X",    "第二次": "2.55"},
-                    {"出場次序": 5, "班別": f"{f_g_num}C", "學號": "02", "姓名": "朱迪",   "第一次": "-",    "第二次": "-"},
-                ]
+                sch_field = load_custom_schedule(f_eid)
+                if (
+                    sch_field is None
+                    or "姓名" not in sch_field.columns
+                    or "出場次序" not in sch_field.columns
+                    or sch_field[sch_field["姓名"] != "（尚無報名）"].empty
+                ):
+                    sch_field = generate_auto_field_schedule(f_eid, f_ename)
 
-            df_field_in = st.data_editor(
-                pd.DataFrame(sample_field_roster),
-                column_config={
-                    "出場次序": st.column_config.NumberColumn(disabled=True),
-                    "班別": st.column_config.TextColumn(disabled=True),
-                    "學號": st.column_config.TextColumn(disabled=True),
-                    "姓名": st.column_config.TextColumn(disabled=True),
-                    "第一次": st.column_config.TextColumn("第 1 次試投/跳", required=False),
-                    "第二次": st.column_config.TextColumn("第 2 次試投/跳", required=False),
-                },
-                hide_index=True,
-                use_container_width=True,
-                key=f"fe_{f_eid}"
-            )
+            valid_sch_field = sch_field[sch_field["姓名"] != "（尚無報名）"].copy()
 
-            if st.button("⚡ 計算田賽最佳成績並計入班名次", type="primary", key=f"fbtn_{f_eid}"):
-                res_field = process_field_event_results(df_field_in)
-                st.dataframe(
-                    res_field[["名次", "出場次序", "班別", "學號", "姓名", "第一次", "第二次", "最佳成績", "得分"]],
+            # 載入已儲存的田賽全體試跳/試擲紀錄（含所有名次與犯規/缺席）
+            saved_attempt_map = {}
+            for r in load_field_attempts(f_eid):
+                k_pair = (str(r.get("班別", "")).strip().upper(), str(r.get("姓名", "")).strip())
+                saved_attempt_map[k_pair] = (_clean_attempt_str(r.get("第一次", "")), _clean_attempt_str(r.get("第二次", "")))
+
+            existing_f_res = [r for r in t_data.get("results", []) if str(r.get("event_id")) == str(f_eid)]
+            for r in existing_f_res:
+                k_pair = (str(r.get("class", "")).strip().upper(), str(r.get("name", "")).strip())
+                if k_pair not in saved_attempt_map and ("attempt1" in r or "attempt2" in r):
+                    saved_attempt_map[k_pair] = (_clean_attempt_str(r.get("attempt1", "")), _clean_attempt_str(r.get("attempt2", "")))
+
+            with c_f_info:
+                if existing_f_res:
+                    st.success(f"✅ 本場次已有已存計分紀錄（共 {len(existing_f_res)} 名獲分選手已計入總榜），下表已自動回顯原紀錄。")
+                else:
+                    st.caption(f"📋 【場次 {f_eid}】{f_ename} ｜ 目前真實報名人數：{len(valid_sch_field)} 人")
+
+            if valid_sch_field.empty:
+                st.warning(f"⚠️ 【場次 {f_eid}】{f_ename} 目前尚無學生報名，請先於「模組 2」完成各班報名後再錄入成績。")
+            else:
+                valid_sch_field["_ord_num"] = pd.to_numeric(valid_sch_field["出場次序"], errors="coerce").fillna(999)
+                valid_sch_field = valid_sch_field.sort_values(by="_ord_num").reset_index(drop=True)
+
+                field_roster = []
+                for row_i, r in valid_sch_field.iterrows():
+                    ord_val = int(r["_ord_num"]) if r["_ord_num"] < 999 else (row_i + 1)
+                    c_cls = str(r.get("班別", "")).strip().upper()
+                    c_nm = str(r.get("姓名", "")).strip()
+                    a1_def, a2_def = saved_attempt_map.get((c_cls, c_nm), ("", ""))
+                    field_roster.append({
+                        "出場次序": ord_val,
+                        "班別": c_cls,
+                        "學號": str(r.get("學號", "")).strip(),
+                        "姓名": c_nm,
+                        "第一次": a1_def,
+                        "第二次": a2_def
+                    })
+
+                f_ver = st.session_state.get("q_ver", 0) + st.session_state.get(f"fe_ver_{f_eid}", 0)
+                df_field_in = st.data_editor(
+                    pd.DataFrame(field_roster),
+                    column_config={
+                        "出場次序": st.column_config.NumberColumn(disabled=True),
+                        "班別": st.column_config.TextColumn(disabled=True),
+                        "學號": st.column_config.TextColumn(disabled=True),
+                        "姓名": st.column_config.TextColumn(disabled=True),
+                        "第一次": st.column_config.TextColumn("第 1 次試投/跳", required=False),
+                        "第二次": st.column_config.TextColumn("第 2 次試投/跳", required=False),
+                    },
                     hide_index=True,
-                    use_container_width=True
+                    use_container_width=True,
+                    key=f"fe_{f_eid}_{f_ver}"
                 )
 
-                t_data["results"] = [r for r in t_data["results"] if str(r.get("event_id")) != str(f_eid)]
-                for _, row in res_field[res_field["得分"] > 0].iterrows():
-                    t_data["results"].append({
-                        "event_id": f_eid, "event_name": f_ename,
-                        "rank": int(row["名次"]), "class": str(row["班別"]).strip().upper(),
-                        "points": int(row["得分"])
-                    })
-                save_tournament_results(t_data)
-                st.success(f"【場次 {f_eid}】{f_ename} 田賽成績與積分已成功累計入班名次榜！")
+                if st.button("⚡ 計算田賽最佳成績並計入班名次", type="primary", key=f"fbtn_{f_eid}"):
+                    res_field, bad_inputs = process_field_event_results(df_field_in)
+                    if bad_inputs:
+                        st.warning("⚠️ 以下輸入格式無法辨識（暫視為無效，請檢查是否多打字元）：" + "、".join(bad_inputs))
+
+                    st.dataframe(
+                        res_field[["名次", "出場次序", "班別", "學號", "姓名", "第一次", "第二次", "最佳成績", "次佳成績", "得分"]],
+                        hide_index=True,
+                        use_container_width=True
+                    )
+
+                    save_field_attempts(f_eid, df_field_in)
+                    t_data["results"] = [r for r in t_data["results"] if str(r.get("event_id")) != str(f_eid)]
+                    for _, row in res_field[res_field["得分"] > 0].iterrows():
+                        t_data["results"].append({
+                            "event_id": f_eid,
+                            "event_name": f_ename,
+                            "rank": int(row["名次"]),
+                            "class": str(row["班別"]).strip().upper(),
+                            "name": str(row["姓名"]).strip(),
+                            "attempt1": _clean_attempt_str(row["第一次"]),
+                            "attempt2": _clean_attempt_str(row["第二次"]),
+                            "points": int(row["得分"])
+                        })
+                    synced = save_tournament_results(t_data)
+                    if synced:
+                        st.success(f"🎉 【場次 {f_eid}】{f_ename} 田賽成績與全體試跳紀錄已成功累計入班名次榜並同步雲端！")
+                    else:
+                        st.warning(f"✅ 【場次 {f_eid}】{f_ename} 田賽成績已儲存於本機（雲端同步失敗，請檢查 GAS 設定）。")
 
         with tab_absent:
             st.subheader("📋 學生缺席與無理棄權登記台")
